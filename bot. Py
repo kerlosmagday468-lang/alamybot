@@ -1,0 +1,476 @@
+import logging
+import sqlite3
+import os
+from datetime import datetime
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, CopyTextButton
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, TypeHandler, ContextTypes, filters
+
+# =====================================
+# SETTINGS (تم وضع التوكن الخاص بك هنا)
+# =====================================
+BOT_TOKEN = "9032688861:AAEyulngxpmcy7aeqkPKT6ndSEups8pW91A" 
+OWNER_ID = 8789964585  
+DB_NAME = "alalmy_vip.db"
+
+BOT_CHANNEL = "https://t.me/AL_Alamy20" 
+DEV_CHANNEL = "https://t.me/AL_Alamy20" 
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
+
+# =====================================
+# DATABASE
+# =====================================
+def db():
+    con = sqlite3.connect(DB_NAME, timeout=30)
+    con.row_factory = sqlite3.Row
+    return con
+
+def init_db():
+    con = db()
+    cur = con.cursor()
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS settings(
+        owner_id INTEGER PRIMARY KEY, 
+        force_sub INTEGER DEFAULT 0, 
+        welcome INTEGER DEFAULT 0, 
+        welcome_text TEXT DEFAULT 'أهلاً بك!', 
+        welcome_btn_type TEXT DEFAULT 'none', 
+        welcome_btn_val TEXT DEFAULT '', 
+        replies INTEGER DEFAULT 0, 
+        payments INTEGER DEFAULT 0
+    )""")
+    cur.execute("CREATE TABLE IF NOT EXISTS channels(id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER, channel_username TEXT)")
+    cur.execute("CREATE TABLE IF NOT EXISTS replies(id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER, keyword TEXT, answer TEXT, btn_type TEXT DEFAULT 'none', btn_val TEXT DEFAULT '')")
+    cur.execute("CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER, method TEXT, details TEXT)")
+    cur.execute("CREATE TABLE IF NOT EXISTS customers(owner_id INTEGER, chat_id INTEGER, connection_id TEXT, is_new INTEGER DEFAULT 1, PRIMARY KEY(owner_id, chat_id, connection_id))")
+    con.commit()
+    con.close()
+
+def get_settings(uid):
+    con = db()
+    row = con.execute("SELECT * FROM settings WHERE owner_id=?", (uid,)).fetchone()
+    con.close()
+    if not row:
+        con = db()
+        con.execute("INSERT INTO settings(owner_id) VALUES(?)", (uid,))
+        con.commit()
+        con.close()
+        return get_settings(uid)
+    return dict(row)
+
+def update_setting(uid, key, value):
+    con = db()
+    con.execute(f"UPDATE settings SET {key}=? WHERE owner_id=?", (value, uid))
+    con.commit()
+    con.close()
+
+# =====================================
+# KEYBOARDS
+# =====================================
+def main_start_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("قناة البوت ↗️", url=BOT_CHANNEL), InlineKeyboardButton("قناة المطور ↗️", url=DEV_CHANNEL)],
+        [InlineKeyboardButton("ALALMY", url=DEV_CHANNEL)],
+        [InlineKeyboardButton("English / العربية", callback_data="change_lang")],
+        [InlineKeyboardButton("لوحة التحكم ⚙️", callback_data="menu_main")]
+    ])
+
+def dashboard_keyboard(s):
+    st_sub = "🟢" if s.get('force_sub') else "🔴"
+    st_rep = "🟢" if s.get('replies') else "🔴"
+    st_pay = "🟢" if s.get('payments') else "🔴"
+    
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔒 التفعيل والتعطيل", callback_data="menu_toggle"), InlineKeyboardButton(f"📢 اشتراك إجباري {st_sub}", callback_data="sub_main")],
+        [InlineKeyboardButton("🚫 الكلمات الممنوعة", callback_data="dummy"), InlineKeyboardButton("👤 إدارة المكتومين", callback_data="dummy")],
+        [InlineKeyboardButton(f"💳 طرق الدفع {st_pay}", callback_data="menu_payments"), InlineKeyboardButton("📅 الرسائل المجدولة", callback_data="dummy")],
+        [InlineKeyboardButton(f"📨 إدارة الردود {st_rep}", callback_data="menu_replies"), InlineKeyboardButton("📢 الإذاعة للعملاء", callback_data="dummy")],
+        [InlineKeyboardButton("❓ الشرح", callback_data="menu_help")],
+        [InlineKeyboardButton("⚙️ الإعدادات المتقدمة", callback_data="dummy")],
+        [InlineKeyboardButton("🔴 قائمة النصابين", callback_data="dummy"), InlineKeyboardButton("🧊 جروب التخزين", callback_data="dummy")],
+        [InlineKeyboardButton("👋 إعدادات الترحيب", callback_data="menu_welcome")],
+        [InlineKeyboardButton("🔙 رجوع للقائمة الرئيسية", callback_data="menu_start")]
+    ])
+
+# =====================================
+# START & CALLBACKS
+# =====================================
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("👋 أهلاً بك في بوت الإدارة.\n\nاختر من القائمة أدناه:", reply_markup=main_start_keyboard())
+
+async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    uid = q.from_user.id
+    data = q.data
+    
+    if data == "check_sub_now":
+        is_sub, missing_channel = await check_user_subscription(context.bot, uid)
+        
+        if is_sub:
+            await q.answer("✅ تم التحقق من اشتراكك بنجاح!", show_alert=True)
+            
+            s = get_settings(OWNER_ID)
+            try:
+                wel_kb = None
+                if s.get('welcome_btn_type') == 'url':
+                    wel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔗 رابط", url=s['welcome_btn_val'])]])
+                
+                conn_id = context.bot_data.get(f"sub_conn_{uid}", None)
+                
+                if conn_id:
+                    await context.bot.send_message(chat_id=uid, text=s.get('welcome_text'), business_connection_id=conn_id, reply_markup=wel_kb)
+                else:
+                    await context.bot.send_message(chat_id=uid, text=s.get('welcome_text'), reply_markup=wel_kb)
+            except Exception as e:
+                print(f"⚠️ فشل إرسال الترحيب: {e}")
+        else:
+            await q.answer("❌ لم تشترك في القناة بعد! اشترك أولاً ثم اضغط تحقق.", show_alert=True)
+        return
+
+    s = get_settings(uid)
+
+    if data == "dummy":
+        await q.answer("🚧 هذه الميزة قيد التطوير.", show_alert=True)
+        return
+    if data == "change_lang":
+        await q.answer("قريباً!", show_alert=True)
+        return
+    if data == "menu_start":
+        await q.edit_message_text("👋 أهلاً بك في البوت:", reply_markup=main_start_keyboard())
+        return
+    if data == "menu_main":
+        text = "👋 مرحباً بك في لوحة التحكم\n\n🔽 حالة الحساب: نسخة تجريبية"
+        await q.edit_message_text(text, reply_markup=dashboard_keyboard(s))
+        return
+    if data == "menu_help":
+        await q.answer("البوت ده مخصص لإدارة أعمالك. تقدر تضبط الاشتراك الإجباري، الردود التلقائية، وطرق الدفع.", show_alert=True)
+        return
+
+    if data == "sub_main":
+        con = db()
+        ch_count = con.execute("SELECT COUNT(*) FROM channels WHERE owner_id=?", (uid,)).fetchone()[0]
+        con.close()
+        st = "مفعل 🟢" if s.get('force_sub') else "مفعل 🔴"
+        text = f"📢 <b>الاشتراك الإجباري:</b>\n\nالحالة: {st}\nعدد القنوات: {ch_count}\n\nاختر الإجراء:"
+        await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("⚙️ إعدادات القنوات", callback_data="sub_settings")],
+            [InlineKeyboardButton(f"تعطيل/تفعيل", callback_data="sub_toggle")],
+            [InlineKeyboardButton("🔙 رجوع", callback_data="menu_main")]
+        ]), parse_mode="HTML")
+        
+    elif data == "sub_settings":
+        await q.edit_message_text("⚙️ <b>إعدادات القنوات:</b>", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ إضافة قناة", callback_data="sub_add_ch"), InlineKeyboardButton("📋 عرض القنوات", callback_data="sub_list_ch")],
+            [InlineKeyboardButton("🔙 رجوع", callback_data="sub_main")]
+        ]), parse_mode="HTML")
+    
+    elif data == "sub_toggle":
+        update_setting(uid, "force_sub", 0 if s.get('force_sub') else 1)
+        await q.answer("تم التحديث!")
+        await callbacks(update, context)
+
+    elif data == "sub_add_ch":
+        context.user_data["state"] = "add_channel"
+        await q.edit_message_text("➕ أرسل يوزر القناة (مثال: @AL_Alamy20):")
+
+    elif data == "sub_list_ch":
+        con = db()
+        chs = con.execute("SELECT * FROM channels WHERE owner_id=?", (uid,)).fetchall()
+        con.close()
+        if not chs:
+            await q.answer("لا توجد قنوات!", show_alert=True)
+            return
+        kb = [[InlineKeyboardButton(f"🗑 حذف {c['channel_username']}", callback_data=f"sub_del_{c['id']}")] for c in chs]
+        kb.append([InlineKeyboardButton("🔙 رجوع", callback_data="sub_settings")])
+        await q.edit_message_text("📋 القنوات المضافة:", reply_markup=InlineKeyboardMarkup(kb))
+
+    elif data.startswith("sub_del_"):
+        cid = int(data.split("_")[2])
+        con = db(); con.execute("DELETE FROM channels WHERE id=?", (cid,)); con.commit(); con.close()
+        await q.answer("تم الحذف!")
+        await q.edit_message_text("⚙️ إعدادات القنوات:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sub_settings")]]))
+
+    elif data == "menu_welcome":
+        st = "مفعل 🟢" if s.get('welcome') else "مفعل 🔴"
+        await q.edit_message_text(f"👋 إعدادات الترحيب:\nالحالة: {st}", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"تعطيل/تفعيل", callback_data="toggle_welcome")],
+            [InlineKeyboardButton("📝 تعديل الترحيب", callback_data="set_welcome_text")],
+            [InlineKeyboardButton("🔙 رجوع", callback_data="menu_main")]
+        ]))
+    elif data == "toggle_welcome":
+        update_setting(uid, "welcome", 0 if s.get('welcome') else 1)
+        await q.answer("تم التحديث!")
+        await callbacks(update, context)
+    elif data == "set_welcome_text":
+        context.user_data["state"] = "set_welcome_text"
+        await q.edit_message_text("أرسل نص الترحيب الجديد:")
+
+    elif data == "menu_replies":
+        st = "مفعل 🟢" if s.get('replies') else "مفعل 🔴"
+        await q.edit_message_text(f"📨 إعدادات الردود:\nالحالة: {st}", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"تعطيل/تفعيل", callback_data="toggle_replies")],
+            [InlineKeyboardButton("➕ إضافة رد", callback_data="add_reply")],
+            [InlineKeyboardButton("📋 عرض الردود", callback_data="list_replies")],
+            [InlineKeyboardButton("🔙 رجوع", callback_data="menu_main")]
+        ]))
+    elif data == "toggle_replies":
+        update_setting(uid, "replies", 0 if s.get('replies') else 1)
+        await q.answer("تم التحديث!")
+        await callbacks(update, context)
+    elif data == "add_reply":
+        context.user_data["state"] = "add_reply_kw"
+        await q.edit_message_text("أرسل الكلمة المفتاحية:")
+    elif data == "list_replies":
+        con = db()
+        reps = con.execute("SELECT * FROM replies WHERE owner_id=?", (uid,)).fetchall()
+        con.close()
+        if not reps:
+            await q.answer("لا توجد ردود!", show_alert=True)
+            return
+        kb = [[InlineKeyboardButton(f"🗑 حذف {r['keyword']}", callback_data=f"del_rep_{r['id']}")] for r in reps]
+        kb.append([InlineKeyboardButton("🔙 رجوع", callback_data="menu_replies")])
+        await q.edit_message_text("📋 الردود المضافة:", reply_markup=InlineKeyboardMarkup(kb))
+    elif data.startswith("del_rep_"):
+        rid = int(data.split("_")[2])
+        con = db(); con.execute("DELETE FROM replies WHERE id=?", (rid,)); con.commit(); con.close()
+        await q.answer("تم الحذف!")
+        await q.edit_message_text("📨 إعدادات الردود:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="menu_replies")]]))
+
+    elif data.startswith("rep_btn_"):
+        btn_type = data.split("_")[2]
+        con = db()
+        if btn_type == "copy":
+            con.execute("INSERT INTO replies (owner_id, keyword, answer, btn_type) VALUES (?,?,?,?)", (uid, context.user_data["kw"], context.user_data["ans"], "copy"))
+            con.commit()
+            await q.edit_message_text("✅ تم الحفظ.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="menu_replies")]]))
+            context.user_data.clear()
+        elif btn_type == "url":
+            context.user_data["btn_type"] = "url"
+            context.user_data["state"] = "rep_btn_url"
+            await q.edit_message_text("أرسل رابط الزر:")
+        else:
+            con.execute("INSERT INTO replies (owner_id, keyword, answer, btn_type) VALUES (?,?,?,?)", (uid, context.user_data["kw"], context.user_data["ans"], "none"))
+            con.commit()
+            await q.edit_message_text("✅ تم الحفظ.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="menu_replies")]]))
+            context.user_data.clear()
+        con.close()
+
+    elif data == "menu_payments":
+        st = "مفعل 🟢" if s.get('payments') else "مفعل 🔴"
+        await q.edit_message_text(f"💳 إعدادات الدفع:\nالحالة: {st}", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"تعطيل/تفعيل", callback_data="toggle_payments")],
+            [InlineKeyboardButton("➕ إضافة رقم", callback_data="add_payment")],
+            [InlineKeyboardButton("📋 عرض الأرقام", callback_data="list_payments")],
+            [InlineKeyboardButton("🔙 رجوع", callback_data="menu_main")]
+        ]))
+    elif data == "toggle_payments":
+        update_setting(uid, "payments", 0 if s.get('payments') else 1)
+        await q.answer("تم التحديث!")
+        await callbacks(update, context)
+    elif data == "add_payment":
+        context.user_data["state"] = "add_pay_name"
+        await q.edit_message_text("أرسل اسم طريقة الدفع (مثال: فودافون كاش):")
+    elif data == "list_payments":
+        con = db()
+        pays = con.execute("SELECT * FROM payments WHERE owner_id=?", (uid,)).fetchall()
+        con.close()
+        if not pays:
+            await q.answer("لا توجد أرقام!", show_alert=True)
+            return
+        kb = [[InlineKeyboardButton(f"🗑 حذف {p['method']}", callback_data=f"del_pay_{p['id']}")] for p in pays]
+        kb.append([InlineKeyboardButton("🔙 رجوع", callback_data="menu_payments")])
+        await q.edit_message_text("📋 الأرقام المضافة:", reply_markup=InlineKeyboardMarkup(kb))
+    elif data.startswith("del_pay_"):
+        pid = int(data.split("_")[2])
+        con = db(); con.execute("DELETE FROM payments WHERE id=?", (pid,)); con.commit(); con.close()
+        await q.answer("تم الحذف!")
+        await q.edit_message_text("💳 إعدادات الدفع:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="menu_payments")]]))
+
+# =====================================
+# TEXT HANDLER (للمالك)
+# =====================================
+async def owner_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if uid != OWNER_ID: return
+    state = context.user_data.get("state")
+    if not state: return
+    text = update.message.text
+
+    if state == "add_channel":
+        if "t.me/" in text: text = "@" + text.split("t.me/")[-1].split("/")[0]
+        elif not text.startswith("@"): text = "@" + text
+        con = db()
+        if not con.execute("SELECT 1 FROM channels WHERE owner_id=? AND channel_username=?", (uid, text)).fetchone():
+            con.execute("INSERT INTO channels (owner_id, channel_username) VALUES (?,?)", (uid, text))
+            con.commit()
+            await update.message.reply_text(f"✅ تم إضافة {text}.")
+        else:
+            await update.message.reply_text("⚠️ مضافة بالفعل.")
+        con.close(); context.user_data.clear()
+    elif state == "set_welcome_text":
+        update_setting(uid, "welcome_text", text)
+        await update.message.reply_text("✅ تم حفظ الترحيب.")
+        context.user_data.clear()
+    elif state == "add_reply_kw":
+        context.user_data["kw"] = text
+        context.user_data["state"] = "add_reply_ans"
+        await update.message.reply_text("الآن أرسل الرد:")
+    elif state == "add_reply_ans":
+        context.user_data["ans"] = text
+        context.user_data["state"] = None
+        await update.message.reply_text("هل تريد إضافة زر للرد؟", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("📋 زر نسخ", callback_data="rep_btn_copy"), InlineKeyboardButton("🔗 زر رابط", callback_data="rep_btn_url")],
+            [InlineKeyboardButton("🚫 بدون زر", callback_data="rep_btn_none")]
+        ]))
+    elif state == "rep_btn_url":
+        if text.startswith("http"):
+            con = db()
+            con.execute("INSERT INTO replies (owner_id, keyword, answer, btn_type, btn_val) VALUES (?,?,?,?,?)", (uid, context.user_data["kw"], context.user_data["ans"], "url", text))
+            con.commit(); con.close()
+            await update.message.reply_text("✅ تم حفظ الرد مع زر (الرابط).")
+            context.user_data.clear()
+        else:
+            await update.message.reply_text("⚠️ الرابط غير صحيح، أرسله مرة أخرى:")
+    elif state == "add_pay_name":
+        context.user_data["pay_name"] = text
+        context.user_data["state"] = "add_pay_details"
+        await update.message.reply_text("الآن أرسل الرقم/التفاصيل:")
+    elif state == "add_pay_details":
+        con = db()
+        con.execute("INSERT INTO payments (owner_id, method, details) VALUES (?,?,?)", (uid, context.user_data["pay_name"], text))
+        con.commit(); con.close()
+        await update.message.reply_text("✅ تم حفظ طريقة الدفع.")
+        context.user_data.clear()
+
+# =====================================
+# BUSINESS & SUBSCRIPTION GATE (CORE)
+# =====================================
+async def check_user_subscription(bot, uid):
+    con = db()
+    chs = con.execute("SELECT channel_username FROM channels WHERE owner_id=?", (OWNER_ID,)).fetchall()
+    con.close()
+    if not chs: return True, None 
+    for c in chs:
+        try:
+            member = await bot.get_chat_member(c['channel_username'], uid)
+            if member.status not in ("creator", "administrator", "member"):
+                return False, c['channel_username'] 
+        except Exception as e:
+            pass 
+    return True, None
+
+async def business_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        if update.deleted_business_messages:
+            await context.bot.send_message(chat_id=OWNER_ID, text="⚠️ <b>تم حذف رسالة</b>\nتم حذف رسالة من قبل العميل.", parse_mode="HTML")
+            return
+
+        if update.business_message:
+            msg = update.business_message
+            chat_id = msg.chat.id
+            conn_id = msg.business_connection_id
+            text = (msg.text or msg.caption or "").strip()
+            
+            if msg.from_user and msg.from_user.id == OWNER_ID: return
+            s = get_settings(OWNER_ID)
+
+            if s.get('force_sub') == 1:
+                is_sub, missing_channel = await check_user_subscription(context.bot, chat_id)
+                if not is_sub:
+                    try: 
+                        await context.bot.delete_message(chat_id=chat_id, message_id=msg.message_id, business_connection_id=conn_id)
+                    except Exception as e: 
+                        print(f"⚠️ لم يتم مسح رسالة العميل: {e}")
+                    
+                    channel_link = missing_channel.replace('@', '')
+                    sub_text = "🔒 <b>عذراً، يجب الاشتراك في قناتنا أولاً لتتمكن من التواصل معنا.</b>\n\nاضغط على الزر أدناه للاشتراك، ثم اضغط على زر (تحقق) للمتابعة."
+                    
+                    kb = InlineKeyboardMarkup([
+                        [InlineKeyboardButton("📢 اضغط هنا للاشتراك", url=f"https://t.me/{channel_link}")],
+                        [InlineKeyboardButton("✅ تحقق من الاشتراك", callback_data="check_sub_now")]
+                    ])
+                    
+                    try:
+                        sent_msg = await context.bot.send_message(chat_id=chat_id, text=sub_text, business_connection_id=conn_id, parse_mode="HTML", reply_markup=kb)
+                        context.bot_data[f"sub_msg_{chat_id}"] = (sent_msg.message_id, conn_id)
+                        context.bot_data[f"sub_conn_{chat_id}"] = conn_id
+                    except Exception as e:
+                        print(f"⚠️ فشل إرسال رسالة الاشتراك: {e}")
+                    return
+
+            con = db()
+            cust = con.execute("SELECT is_new FROM customers WHERE chat_id=?", (chat_id,)).fetchone()
+            
+            if not cust:
+                con.execute("INSERT INTO customers VALUES (?,?,?,1)", (OWNER_ID, chat_id, conn_id))
+                con.commit()
+                
+                name = msg.from_user.first_name if msg.from_user else "غير معروف"
+                uname = f"@{msg.from_user.username}" if msg.from_user and msg.from_user.username else "غير متوفر"
+                card = f"👤 <b>عميل جديد</b>\n📇 الاسم: {name}\n🔗 اليوزر: {uname}\n🆔 الآي دي: <code>{chat_id}</code>"
+                try: await context.bot.send_message(chat_id=OWNER_ID, text=card, parse_mode="HTML")
+                except: pass
+
+                if s.get('welcome') == 1:
+                    wel_kb = None
+                    if s.get('welcome_btn_type') == 'url':
+                        wel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔗 رابط", url=s['welcome_btn_val'])]])
+                    try: await context.bot.send_message(chat_id=chat_id, text=s.get('welcome_text'), business_connection_id=conn_id, reply_markup=wel_kb)
+                    except Exception as e: print(f"⚠️ فشل إرسال الترحيب: {e}")
+            
+            if not text: 
+                con.close()
+                return
+
+            reply_sent = False
+            if s.get('replies') == 1:
+                reps = con.execute("SELECT keyword, answer, btn_type, btn_val FROM replies").fetchall()
+                for r in reps:
+                    if r['keyword'].lower() in text.lower():
+                        rep_kb = None
+                        if r['btn_type'] == 'copy':
+                            rep_kb = InlineKeyboardMarkup([[InlineKeyboardButton("📋 نسخ النص", copy_text=CopyTextButton(text=r['answer'][:256]))]])
+                        elif r['btn_type'] == 'url':
+                            rep_kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔗 فتح الرابط", url=r['btn_val'])]])
+                        
+                        try:
+                            await context.bot.send_message(chat_id=chat_id, text=r['answer'], business_connection_id=conn_id, reply_markup=rep_kb)
+                            reply_sent = True
+                        except Exception as e: print(f"⚠️ فشل إرسال الرد التلقائي: {e}")
+                        break 
+
+            if not reply_sent and text.lower() in ("فودافون كاش", "الدفع", "طرق الدفع") and s.get('payments') == 1:
+                pays = con.execute("SELECT method, details FROM payments").fetchall()
+                for p in pays:
+                    try:
+                        await context.bot.send_message(
+                            chat_id=chat_id, text=f"💳 <b>{p['method']}</b>\n\n{p['details']}", 
+                            business_connection_id=conn_id, parse_mode="HTML",
+                            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📋 نسخ الرقم", copy_text=CopyTextButton(text=p['details'][:256]))]])
+                        )
+                    except Exception as e: print(f"⚠️ فشل إرسال الدفع: {e}")
+            con.close()
+    except Exception as e:
+        print(f"🔥 BUSINESS ERROR: {e}")
+
+# =====================================
+# MAIN
+# =====================================
+def main():
+    init_db()
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CallbackQueryHandler(callbacks))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, owner_input))
+    app.add_handler(TypeHandler(Update, business_handler), group=5)
+
+    print("====================================")
+    print("🚀 ALALMY BOT IS RUNNING...")
+    print("====================================")
+    
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
+
+if __name__ == "__main__":
+    main()
